@@ -1,0 +1,15 @@
+menu "C6 OpenMANET bridge"
+    config C6_MESH_DIAGNOSTICS
+        bool "Log mesh discovery and authentication progress"
+        default y
+    config C6_MESH_AUTO_START
+        bool "Start the experimental mesh automatically"
+        default n
+        help
+            Start normal mesh/AP operation after reset unless USB stop saved
+            the persistent paused override. USB start clears that override.
+    config C6_MESH_TX_DBM
+        int "Maximum HaLow TX power for bring-up (dBm)"
+        range 1 20
+        default 8
+endmenu

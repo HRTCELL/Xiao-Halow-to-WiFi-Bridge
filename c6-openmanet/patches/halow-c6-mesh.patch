@@ -1,0 +1,705 @@
+diff --git a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c
+index 625b05f..a01660f 100644
+--- a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c
++++ b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c
+@@ -18,6 +18,10 @@
+  */
+ 
+ #include <string.h>
++#include "sdkconfig.h"
++#if CONFIG_C6_MESH_DIAGNOSTICS
++#define MMLOG_LEVEL_OVRD 5
++#endif
+ 
+ #include "common/common.h"
+ #include "common/consbuf.h"
+@@ -42,6 +46,7 @@
+ #include "umac/interface/umac_interface_data.h"
+ #include "umac/keys/umac_keys.h"
+ #include "umac/mesh/umac_mesh.h"
++#include "umac/mesh/mesh_channel.h"
+ #include "umac/rc/umac_rc.h"
+ #include "umac/regdb/umac_regdb.h"
+ 
+@@ -66,7 +71,8 @@ extern int mmint_aes_siv_decrypt(const uint8_t *key, size_t key_len, const uint8
+ extern void *mesh_sae_alloc(void);
+ extern void mesh_sae_free(void *handle);
+ extern int mesh_sae_build_commit(void *handle, const uint8_t *our_mac, const uint8_t *peer_mac,
+-                                 const char *password, size_t password_len, uint8_t *out,
++                                 const char *password, size_t password_len,
++                                 const uint8_t *mesh_id, size_t mesh_id_len, bool h2e, uint8_t *out,
+                                  size_t out_cap, size_t *out_len);
+ extern int mesh_sae_process_commit(void *handle, const uint8_t *body, size_t len);
+ extern int mesh_sae_build_confirm(void *handle, uint8_t *out, size_t out_cap, size_t *out_len);
+@@ -76,7 +82,7 @@ extern int mesh_sae_state(void *handle);
+ extern void mesh_sae_clear_temp(void *handle);
+ /* Validate a peer Commit's crypto (scalar-range + on-curve) on a throwaway SAE without touching a live
+  * instance — gates the ACCEPTED-state reauth so a malformed Commit cannot flap an established link. */
+-extern int mesh_sae_validate_commit(const uint8_t *body, size_t len);
++extern int mesh_sae_validate_commit(const uint8_t *body, size_t len, bool h2e);
+ /* Shared mesh SAE password (matches the Linux sae_password for cross-vendor interop, P3d). */
+ #define MESH_SAE_PASSWORD "rimbamesh2026"
+ /* Max SAE auth body we build/carry (group-19 Commit ~98 B, Confirm ~34 B). */
+@@ -113,6 +119,9 @@ struct umac_mesh_context
+     uint8_t mesh_mac[6]; /* our MAC: SA and BSSID in beacons */
+     uint8_t mesh_id[MORSE_CMD_MESH_ID_LEN_MAX];
+     uint8_t mesh_id_len;
++    char passphrase[64];
++    bool sae_h2e;
++    uint8_t bootstrap_peer[6];
+     uint16_t beacon_interval_tu;
+     uint8_t s1g_op_chan_width;
+     uint8_t s1g_operating_class;
+@@ -130,6 +139,54 @@ struct umac_mesh_context
+ /* Single interface is supported, so a file-static context is sufficient. */
+ static struct umac_mesh_context mesh_ctx;
+ 
++static void umac_mesh_bootstrap_peer(void *arg1, void *arg2)
++{
++    MM_UNUSED(arg1); MM_UNUSED(arg2);
++    if (mesh_ctx.active && !mm_mac_addr_is_zero(mesh_ctx.bootstrap_peer))
++        mmwlan_mesh_peer_open(mesh_ctx.bootstrap_peer);
++}
++
++static uint16_t mesh_sae_commit_status(void)
++{
++    return mesh_ctx.sae_h2e ? 126 : 0; /* WLAN_STATUS_SAE_HASH_TO_ELEMENT */
++}
++
++int mmwlan_mesh_sae_selftest(bool h2e)
++{
++    static const uint8_t a[6] = { 2, 0, 0, 0, 0, 1 };
++    static const uint8_t b[6] = { 2, 0, 0, 0, 0, 2 };
++    static const uint8_t id[] = "c6-sae-selftest";
++    static const char password[] = "selftest-only-password";
++    void *left = mesh_sae_alloc(), *right = mesh_sae_alloc();
++    uint8_t lc[192], rc[192], lf[192], rf[192];
++    uint8_t lk[32], rk[32], li[16], ri[16];
++    size_t lcn = 0, rcn = 0, lfn = 0, rfn = 0;
++    int result = -1;
++    if (!left || !right) goto done;
++    if (mesh_sae_build_commit(left, a, b, password, sizeof(password) - 1,
++                              id, sizeof(id) - 1, h2e, lc, sizeof(lc), &lcn) ||
++        mesh_sae_build_commit(right, b, a, password, sizeof(password) - 1,
++                              id, sizeof(id) - 1, h2e, rc, sizeof(rc), &rcn) ||
++        mesh_sae_process_commit(left, rc, rcn) ||
++        mesh_sae_process_commit(right, lc, lcn) ||
++        mesh_sae_get_keys(left, lk, li) || mesh_sae_get_keys(right, rk, ri) ||
++        memcmp(lk, rk, sizeof(lk)) || memcmp(li, ri, sizeof(li)) ||
++        mesh_sae_build_confirm(left, lf, sizeof(lf), &lfn) ||
++        mesh_sae_build_confirm(right, rf, sizeof(rf), &rfn) ||
++        mesh_sae_check_confirm(left, rf, rfn) ||
++        mesh_sae_check_confirm(right, lf, lfn)) goto done;
++    if (rfn < 3) goto done;
++    rf[rfn - 1] ^= 1;
++    if (mesh_sae_check_confirm(left, rf, rfn) == 0) goto done;
++    result = 0;
++done:
++    mesh_sae_free(left);
++    mesh_sae_free(right);
++    memset(lk, 0, sizeof(lk));
++    memset(rk, 0, sizeof(rk));
++    return result;
++}
++
+ bool umac_mesh_is_active(void)
+ {
+     return mesh_ctx.active;
+@@ -196,7 +253,7 @@ static void mesh_build_config_ie(struct consbuf *buf)
+ /* S1G short-beacon frame control: version 0, type EXT(3), subtype S1G_BEACON(1) => low byte
+  * 0x1c; high byte 0x08 matches the morse Linux reference (no Next-TBTT/Compressed-SSID/ANO
+  * optional fields present, so the IEs follow the 15-byte header directly). */
+-#define MESH_S1G_BEACON_FC (0x081cu)
++#define MESH_S1G_BEACON_FC (0x001cu)
+ 
+ /* RSN IE (48) for the secured (SAE) mesh — version 1, group+pairwise CCMP, AKM SAE, RSN caps 0.
+  * Emitted in BOTH the beacon (P3d, so a Linux SAE peer accepts the candidate) and the peering
+@@ -221,7 +278,12 @@ static void umac_mesh_build_beacon(struct umac_data *umacd, struct consbuf *buf,
+     if (hdr)
+     {
+         memset(hdr, 0, sizeof(*hdr));
+-        hdr->frame_control = htole16(MESH_S1G_BEACON_FC);
++        uint8_t operating =
++            dot11_s1g_op_chan_width_get_op_chan_width(mesh_ctx.s1g_op_chan_width) + 1;
++        uint8_t primary =
++            dot11_s1g_op_chan_width_get_pri_chan_width(mesh_ctx.s1g_op_chan_width) ? 1 : 2;
++        hdr->frame_control = htole16(MESH_S1G_BEACON_FC |
++                                    mesh_beacon_bss_bw_bits(primary, operating));
+         hdr->duration = 0;
+         mac_addr_copy(hdr->source_addr, mesh_ctx.mesh_mac);
+         hdr->time_stamp = 0;     /* partial TSF — firmware fills if it manages beacon timing */
+@@ -257,11 +319,19 @@ static void umac_mesh_build_beacon(struct umac_data *umacd, struct consbuf *buf,
+         op->channel_center_freq = mesh_ctx.s1g_centre_chan;
+     }
+ 
++    /* Wildcard SSID precedes RSN/Mesh ID in Linux S1G mesh beacons. */
++    static const uint8_t wildcard_ssid[] = { 0, 0 };
++    consbuf_append(buf, wildcard_ssid, sizeof(wildcard_ssid));
++
+     /* RSN IE (48) — secured mesh (P3d). A Linux SAE mesh advertises the RSN IE in its beacon; without
+      * it a Linux peer treats the ESP as a security-incompatible candidate (Mesh Config says auth=SAE
+      * but no RSN params) and won't create a peer for it, dropping the ESP's SAE Commits. Same IE the
+      * peering Open carries. (Was deferred in P2d.3 — needed once a real Linux peer is on the other end.) */
+     consbuf_append(buf, mesh_rsn_ie, sizeof(mesh_rsn_ie));
++    if (mesh_ctx.sae_h2e) {
++        static const uint8_t rsnx_h2e[] = { 244, 1, 0x20 };
++        consbuf_append(buf, rsnx_h2e, sizeof(rsnx_h2e));
++    }
+ 
+     /* Mesh ID IE (114) then Mesh Configuration IE (113). */
+     const uint8_t mesh_id_hdr[2] = { DOT11_IE_MESH_ID, mesh_ctx.mesh_id_len };
+@@ -486,6 +556,10 @@ struct mesh_peer
+     uint8_t peer_mgtk[16];
+     uint8_t peer_mgtk_rsc[8];
+     bool peer_mgtk_valid;
++    uint8_t peer_igtk[16];
++    uint8_t peer_igtk_ipn[6];
++    uint16_t peer_igtk_id;
++    bool peer_igtk_valid;
+     /* Per-peer SAE (Dragonfly) sub-FSM. P3c: the SAE PMK is LOAD-BEARING — peer->pmk feeds the AMPE
+      * AEK + the per-pair MTK, and peer->pmkid goes on-wire in the MPM IE (the static mesh_p2_pmk is
+      * gone; the Open is deferred until SAE accepts). The protocol state is mirrored HERE (not in the
+@@ -766,7 +840,11 @@ static void umac_mesh_build_peering(struct umac_data *umacd, struct consbuf *buf
+     if (!is_close)
+     {
+         ie_s1g_capabilities_build(umacd, buf);
+-        consbuf_append(buf, mesh_rsn_ie, sizeof(mesh_rsn_ie)); /* RSN IE (48) — P2d.3, after S1G caps */
++        consbuf_append(buf, mesh_rsn_ie, sizeof(mesh_rsn_ie));
++        if (mesh_ctx.sae_h2e) {
++            static const uint8_t rsnx_h2e[] = { 244, 1, 0x20 };
++            consbuf_append(buf, rsnx_h2e, sizeof(rsnx_h2e));
++        }
+     }
+     const uint8_t mesh_id_hdr[2] = { DOT11_IE_MESH_ID, mesh_ctx.mesh_id_len };
+     consbuf_append(buf, mesh_id_hdr, sizeof(mesh_id_hdr));
+@@ -978,15 +1056,16 @@ static void mesh_sae_start(struct mesh_peer *peer)
+     /* mesh_sae_build_commit is DESTRUCTIVE: it runs sae_set_group -> sae_clear_data, wiping
+      * pmk/state/peer scalars. Call it EXACTLY ONCE per session and replay the cached bytes for every
+      * retransmit/resync — never rebuild (would silently destroy a derived PMK). */
+-    if (mesh_sae_build_commit(peer->sae, mesh_ctx.mesh_mac, peer->mac, MESH_SAE_PASSWORD,
+-                              strlen(MESH_SAE_PASSWORD), peer->sae_commit, sizeof(peer->sae_commit),
++    if (mesh_sae_build_commit(peer->sae, mesh_ctx.mesh_mac, peer->mac, mesh_ctx.passphrase,
++                              strlen(mesh_ctx.passphrase), mesh_ctx.mesh_id, mesh_ctx.mesh_id_len,
++                              mesh_ctx.sae_h2e, peer->sae_commit, sizeof(peer->sae_commit),
+                               &peer->sae_commit_len) != 0)
+     {
+         mesh_sae_free(peer->sae);
+         peer->sae = NULL;
+         return;
+     }
+-    (void)umac_mesh_tx_auth(peer, 1 /*txn*/, 0 /*status*/, peer->sae_commit, peer->sae_commit_len);
++    (void)umac_mesh_tx_auth(peer, 1 /*txn*/, mesh_sae_commit_status(), peer->sae_commit, peer->sae_commit_len);
+     peer->sae_state = MESH_SAE_COMMITTED; /* "Init and sent commit" (ieee802_11.c:1696) */
+     peer->sae_sync = 0;
+     peer->sae_last_tx_ms = now;           /* arm retransmit (sae_set_retransmit_timer) */
+@@ -1061,6 +1140,12 @@ static void mesh_sae_handle_rx(struct mesh_peer *peer, uint16_t txn, uint16_t st
+ {
+     uint32_t now = mmosal_get_time_ms();
+ 
++    if (txn == 1 && status != mesh_sae_commit_status())
++    {
++        MMLOG_WRN("MESH-SAE unexpected Commit status=%u expected=%u\n",
++                  status, mesh_sae_commit_status());
++        return;
++    }
+     if (txn != 1 && txn != 2)
+     {
+         return; /* ieee802_11.c:998-999 */
+@@ -1072,7 +1157,7 @@ static void mesh_sae_handle_rx(struct mesh_peer *peer, uint16_t txn, uint16_t st
+      * (ieee802_11.c:1041-1052). Normally the peer already started SAE at discovery, so sae != NULL. */
+     if (peer->sae == NULL)
+     {
+-        if (txn != 1 || status != 0)
++        if (txn != 1 || status != mesh_sae_commit_status())
+         {
+             return;
+         }
+@@ -1105,7 +1190,7 @@ static void mesh_sae_handle_rx(struct mesh_peer *peer, uint16_t txn, uint16_t st
+                 return;
+             }
+             peer->sae_sync++;
+-            (void)umac_mesh_tx_auth(peer, 1, 0, peer->sae_commit, peer->sae_commit_len);
++            (void)umac_mesh_tx_auth(peer, 1, mesh_sae_commit_status(), peer->sae_commit, peer->sae_commit_len);
+             (void)mesh_sae_process_commit(peer->sae, body, len);
+             mesh_sae_tx_confirm(peer);
+             peer->sae_last_tx_ms = now; /* stay CONFIRMED */
+@@ -1125,13 +1210,13 @@ static void mesh_sae_handle_rx(struct mesh_peer *peer, uint16_t txn, uint16_t st
+             * so hostap KEEPS the ACCEPTED link. Only a well-formed, success, non-reflected Commit (what a
+             * genuine restart emits) may tear the link down — else a single forged/malformed/reflected
+             * Commit spoofing the peer's MAC would flap an established secure link. Gate accordingly. */
+-            if (status != 0 ||                                          /* status-success (:1466) */
++            if (status != mesh_sae_commit_status() ||                   /* expected SAE mode (:1466) */
+                 peer->sae_commit_len < 3 ||                             /* our commit must be cached */
+                 len < peer->sae_commit_len ||                          /* well-formed for our group */
+                 memcmp(body, peer->sae_commit, 2) != 0 ||              /* same SAE group (:1457-1462) */
+                 memcmp(body + 2, peer->sae_commit + 2,
+                        peer->sae_commit_len - 2) == 0 ||               /* reflection of our commit (:1511) */
+-                mesh_sae_validate_commit(body, len) != 0)              /* crypto-valid: scalar∈[1,r-1] + on-curve
++                mesh_sae_validate_commit(body, len, mesh_ctx.sae_h2e) != 0)              /* crypto-valid: scalar∈[1,r-1] + on-curve
+                                                                         * (sae_parse_commit, :1502/1538) [GAP-C] */
+             {
+                 break; /* not a genuine restart trigger — keep the ACCEPTED link (hostap drops it intact) */
+@@ -1160,7 +1245,7 @@ static void mesh_sae_handle_rx(struct mesh_peer *peer, uint16_t txn, uint16_t st
+                 return;
+             }
+             peer->sae_sync++;
+-            (void)umac_mesh_tx_auth(peer, 1, 0, peer->sae_commit, peer->sae_commit_len);
++            (void)umac_mesh_tx_auth(peer, 1, mesh_sae_commit_status(), peer->sae_commit, peer->sae_commit_len);
+             peer->sae_last_tx_ms = now; /* stay COMMITTED */
+             break;
+ 
+@@ -1259,6 +1344,9 @@ void umac_mesh_handle_auth(struct umac_data *umacd, struct mmpktview *rxbufview)
+     {
+         return;
+     }
++    MMLOG_ERR("MESH SAE RX from " MM_MAC_ADDR_FMT " txn=%u status=%u bytes=%u\n",
++              MM_MAC_ADDR_VAL(result.sta_address), result.seq, result.status_code,
++              (unsigned)result.auth_data_len);
+     /* SAE peers are discovered via beacons (mmwlan_mesh_peer_open) or an inbound MPM Open
+      * (umac_mesh_handle_action) — both create the peer AND start SAE. An auth frame from a peer we
+      * don't yet track is dropped (like Linux's mesh_pending_auth, which waits for a peer candidate
+@@ -1267,6 +1355,7 @@ void umac_mesh_handle_auth(struct umac_data *umacd, struct mmpktview *rxbufview)
+     struct mesh_peer *peer = mesh_peer_find(result.sta_address);
+     if (peer == NULL)
+     {
++        MMLOG_ERR("MESH SAE RX ignored: peer not discovered\n");
+         return;
+     }
+     /* A received auth frame is peer liveness AND SAE forward progress. Reset the peering retry counter
+@@ -1316,7 +1405,7 @@ static void umac_mesh_plink_tick(void *arg1, void *arg2)
+                 peer->sae_sync++;
+                 if (peer->sae_state == MESH_SAE_COMMITTED)
+                 {
+-                    (void)umac_mesh_tx_auth(peer, 1, 0, peer->sae_commit, peer->sae_commit_len);
++                    (void)umac_mesh_tx_auth(peer, 1, mesh_sae_commit_status(), peer->sae_commit, peer->sae_commit_len);
+                     peer->sae_last_tx_ms = now;
+                 }
+                 else if (peer->sae_state == MESH_SAE_CONFIRMED)
+@@ -1442,6 +1531,10 @@ void umac_mesh_handle_peer_beacon(const uint8_t *peer_mac, const uint8_t *ies, u
+     {
+         return;
+     }
++    static unsigned diagnostic_beacons;
++    if (diagnostic_beacons++ < 3)
++        MMLOG_ERR("MESH beacon RX from " MM_MAC_ADDR_FMT " IEs=%lu\n",
++                  MM_MAC_ADDR_VAL(peer_mac), (unsigned long)ies_len);
+     /* Only peer within our own MBSS: require a Mesh ID (114) that matches ours. A peer mesh
+      * node's S1G beacon carries the Mesh ID like any mesh beacon. */
+     uint32_t off = 0;
+@@ -1673,6 +1766,29 @@ static void umac_mesh_peer_secure_estab(struct mesh_peer *peer)
+      * the Open, before group TX begins). Applying a non-zero RSC is deferred with the real AMPE in P2d. */
+     st = umac_keys_install_key(peer->stad, vif, &pmgtk);
+     MMLOG_DBG("MESH-SEC: install peer MGTK (group RX) aid=%u st=%d\n", peer->aid, (int)st);
++    if (peer->peer_igtk_valid)
++    {
++        /* Native BIP uses the transmitter's peer keychain. Install once at
++         * ESTAB, preserving the authenticated IPN as the replay floor. */
++        struct umac_key igtk = { .key_id = (uint8_t)peer->peer_igtk_id,
++                                .key_type = UMAC_KEY_TYPE_IGTK, .key_len = 16 };
++        memcpy(igtk.key_data, peer->peer_igtk, sizeof(peer->peer_igtk));
++        for (unsigned i = 0; i < sizeof(peer->peer_igtk_ipn); ++i)
++        {
++            igtk.rx_seq[UMAC_KEY_RX_COUNTER_SPACE_DEFAULT] |=
++                (uint64_t)peer->peer_igtk_ipn[i] << (8 * i);
++        }
++        st = umac_keys_install_key(peer->stad, vif, &igtk);
++        if (st != MMWLAN_SUCCESS)
++        {
++            MMLOG_ERR("MESH-SEC: peer IGTK install failed; holding peer\n");
++            peer->state = MESH_PLINK_HOLDING;
++            peer->retries = 0;
++            return;
++        }
++        umac_sta_data_set_security(peer->stad, MMWLAN_SAE, MMWLAN_PMF_REQUIRED);
++        MMLOG_INF("MESH-SEC: peer PMF enabled with authenticated IGTK\n");
++    }
+ }
+ #endif /* MMWLAN_MESH_SEC_PHASE1 */
+ 
+@@ -1794,6 +1910,8 @@ static bool mesh_process_ampe(struct mesh_peer *peer, const uint8_t *body, uint3
+ {
+     if (mic_off + 2 + AMPE_AES_BLOCK_SIZE > body_len)
+     {
++        MMLOG_WRN("MESH-SEC: truncated AMPE MIC action=%u body=%lu mic=%lu\n",
++                  (unsigned)action, (unsigned long)body_len, (unsigned long)mic_off);
+         return false;
+     }
+     const uint8_t *crypt = &body[mic_off + 2];        /* 16-byte SIV IV || ciphertext */
+@@ -1803,9 +1921,13 @@ static bool mesh_process_ampe(struct mesh_peer *peer, const uint8_t *body, uint3
+         return false;
+     }
+     uint32_t plain_len = crypt_len - AMPE_AES_BLOCK_SIZE;
+-    uint8_t ampe_buf[2 + 4 + 32 + 32 + 16 + 8 + 4];   /* 98 — the max AMPE element */
++    /* A PMF-enabled peer appends IGTK data: key ID (2), IPN (6), key (16).
++     * Match mesh_rsn_protect_frame's 98-byte base Open plus that extension. */
++    uint8_t ampe_buf[2 + 4 + 32 + 32 + 16 + 8 + 4 + 2 + 6 + 16]; /* 122 */
+     if (plain_len > sizeof(ampe_buf))
+     {
++        MMLOG_WRN("MESH-SEC: AMPE plaintext exceeds scratch action=%u bytes=%lu max=%u\n",
++                  (unsigned)action, (unsigned long)plain_len, (unsigned)sizeof(ampe_buf));
+         return false;
+     }
+     /* AAD (fixed-6, SWAPPED vs TX): {TA=peer(sa), RA=us, first 6 action-body bytes}. #16: canonicalise the
+@@ -1830,11 +1952,15 @@ static bool mesh_process_ampe(struct mesh_peer *peer, const uint8_t *body, uint3
+     /* Plaintext = the AMPE element [139][len][suite][local_nonce][peer_nonce][GTKdata?]. */
+     if (plain_len < 2 || ampe_buf[0] != WLAN_EID_AMPE)
+     {
++        MMLOG_WRN("MESH-SEC: invalid AMPE element action=%u bytes=%lu\n",
++                  (unsigned)action, (unsigned long)plain_len);
+         return false;
+     }
+     uint8_t ampe_ie_len = ampe_buf[1];
+     if (ampe_ie_len < 68 || (uint32_t)(2 + ampe_ie_len) > plain_len)
+     {
++        MMLOG_WRN("MESH-SEC: invalid AMPE element length action=%u ie=%u bytes=%lu\n",
++                  (unsigned)action, (unsigned)ampe_ie_len, (unsigned long)plain_len);
+         return false;
+     }
+     /* peer_nonce echo (offset 38): must be zero (peer hasn't heard us) or equal our own nonce. */
+@@ -1846,6 +1972,23 @@ static bool mesh_process_ampe(struct mesh_peer *peer, const uint8_t *body, uint3
+                   MM_MAC_ADDR_VAL(sa));
+         return false;
+     }
++    /* Validate optional IGTK data before changing any peer state. BIP-CMAC-128
++     * uses KeyID 4/5 and a 16-byte key, after the 98-byte base Open. */
++    bool have_igtk = action == WLAN_SP_MESH_PEERING_OPEN && ampe_ie_len >= 120;
++    uint16_t igtk_id = 0;
++    if (have_igtk)
++    {
++        igtk_id = (uint16_t)(ampe_buf[98] | ((uint16_t)ampe_buf[99] << 8));
++        if (igtk_id != 4 && igtk_id != 5)
++        {
++            MMLOG_WRN("MESH-SEC: unsupported peer IGTK KeyID\n");
++            return false;
++        }
++    }
++    else if (action == WLAN_SP_MESH_PEERING_OPEN && ampe_ie_len > 96)
++    {
++        return false; /* truncated IGTK extension */
++    }
+     /* Learn the peer's local_nonce (offset 6). */
+     memcpy(peer->peer_nonce, &ampe_buf[2 + 4], 32);
+     peer->peer_nonce_valid = true;
+@@ -1856,6 +1999,13 @@ static bool mesh_process_ampe(struct mesh_peer *peer, const uint8_t *body, uint3
+         memcpy(peer->peer_mgtk_rsc, &ampe_buf[2 + 4 + 32 + 32 + 16], 8);
+         peer->peer_mgtk_valid = true;
+     }
++    if (have_igtk)
++    {
++        peer->peer_igtk_id = igtk_id;
++        memcpy(peer->peer_igtk_ipn, &ampe_buf[100], sizeof(peer->peer_igtk_ipn));
++        memcpy(peer->peer_igtk, &ampe_buf[106], sizeof(peer->peer_igtk));
++        peer->peer_igtk_valid = true;
++    }
+     return true;
+ }
+ 
+@@ -2381,10 +2531,16 @@ static void umac_mesh_build_hwmp(struct umac_data *umacd, struct consbuf *buf, v
+ 
+ static void umac_mesh_tx_hwmp(struct hwmp_frame_params *p)
+ {
+-    /* Leaf mode emits no HWMP at all — this is the single TX chokepoint for every PREQ/PREP,
+-     * whether originated by us (start_discovery, PREP-as-target) or forwarded for someone else
+-     * (PREQ flood, PREP forward). Gating here makes the node invisible to HWMP path selection. */
+-    if (!mesh_ctx.active || mesh_ctx.common_stad == NULL || !g_mesh_multihop)
++    /* A leaf still answers discovery for its own address: Linux resolves even
++     * direct unicast through PREQ/PREP. It must not originate or relay HWMP. */
++    if (!mesh_ctx.active || mesh_ctx.common_stad == NULL)
++    {
++        return;
++    }
++    if (!g_mesh_multihop &&
++        (p->action != HWMP_MPATH_PREP || p->da == NULL ||
++         memcmp(p->target_addr, mesh_ctx.mesh_mac, MMWLAN_MAC_ADDR_LEN) != 0 ||
++         umac_mesh_get_peer_stad(p->da) == NULL))
+     {
+         return;
+     }
+@@ -3915,7 +4071,8 @@ static enum mmwlan_status mesh_chip_start_beaconing(uint16_t vif_id)
+ 
+ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args)
+ {
+-    if (args == NULL || args->mesh_id_len == 0 || args->mesh_id_len > MORSE_CMD_MESH_ID_LEN_MAX)
++    if (args == NULL || args->mesh_id_len == 0 || args->mesh_id_len > MORSE_CMD_MESH_ID_LEN_MAX ||
++        memchr(args->passphrase, '\0', sizeof(args->passphrase)) == NULL)
+     {
+         return MMWLAN_INVALID_ARGUMENT;
+     }
+@@ -3923,6 +4080,8 @@ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args)
+     struct umac_data *umacd = umac_data_get_umacd();
+ 
+     /* Boot-time STA (or anything else) must go away — MESH is exclusive. */
++    enum mmwlan_status core_status = umac_core_start(umacd);
++    if (core_status != MMWLAN_SUCCESS) return core_status;
+     umac_mesh_tear_down_active_interfaces(umacd);
+ 
+     const uint8_t *iface_mac = args->if_addr;
+@@ -3964,7 +4123,37 @@ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args)
+         status = mac_st;
+         goto fail;
+     }
+-    status = umac_interface_set_channel_from_regdb(umacd, chan, false);
++    if (args->primary_bw_mhz != 0)
++    {
++        if ((args->primary_bw_mhz != 1 && args->primary_bw_mhz != 2) ||
++            args->primary_bw_mhz > chan->bw_mhz ||
++            args->primary_1mhz_chan_idx >= chan->bw_mhz)
++        {
++            status = MMWLAN_INVALID_ARGUMENT;
++            goto fail;
++        }
++        const struct mmwlan_s1g_channel *primary = umac_interface_calc_pri_channel(
++            umacd, chan, args->primary_1mhz_chan_idx, args->primary_bw_mhz);
++        if (primary == NULL)
++        {
++            status = MMWLAN_CHANNEL_INVALID;
++            goto fail;
++        }
++        struct ie_s1g_operation selected_operation = {
++            .primary_channel_width_mhz = args->primary_bw_mhz,
++            .operation_channel_width_mhz = chan->bw_mhz,
++            .primary_1mhz_channel_loc = args->primary_bw_mhz == 2 ?
++                                       args->primary_1mhz_chan_idx % 2 : 0,
++            .operating_class = chan->global_operating_class,
++            .primary_channel_number = primary->s1g_chan_num,
++            .operating_channel_index = chan->s1g_chan_num,
++        };
++        status = umac_interface_set_channel(umacd, &selected_operation);
++    }
++    else
++    {
++        status = umac_interface_set_channel_from_regdb(umacd, chan, false);
++    }
+     if (status != MMWLAN_SUCCESS)
+     {
+         MMLOG_ERR("MESH: set_channel failed: %d\n", (int)status);
+@@ -3981,8 +4170,8 @@ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args)
+      * umac_mesh_is_active(), so the host must be ready to serve beacons the moment
+      * MESH_CONFIG(START) enables firmware beaconing — otherwise the firmware
+      * beacons into an unready host and the command channel backs up (page
+-     * exhaustion). 1 MHz primary+operating (channel_width=0x01); the S1G
+-     * centre/primary channel number both equal s1g_chan_num for a 1 MHz channel. */
++     * exhaustion). Advertise the operation that was actually programmed into
++     * the radio, including primary width and channel location. */
+     memset(&mesh_ctx, 0, sizeof(mesh_ctx));
+     memset(mesh_peers, 0, sizeof(mesh_peers)); /* fresh peer table for this MBSS */
+     mesh_path_tbl_reset(); /* fresh HWMP path table (NILs the hash buckets — not a bare memset) */
+@@ -4012,11 +4201,25 @@ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args)
+     }
+     memcpy(mesh_ctx.mesh_id, args->mesh_id, args->mesh_id_len);
+     mesh_ctx.mesh_id_len = args->mesh_id_len;
++    mesh_ctx.sae_h2e = args->sae_h2e;
++    memcpy(mesh_ctx.bootstrap_peer, args->bootstrap_peer, sizeof(mesh_ctx.bootstrap_peer));
++    const char *passphrase = args->passphrase[0] ? args->passphrase : MESH_SAE_PASSWORD;
++    memcpy(mesh_ctx.passphrase, passphrase, strlen(passphrase) + 1);
+     mesh_ctx.beacon_interval_tu = args->beacon_interval_tu;
+-    mesh_ctx.s1g_op_chan_width = 0x01;
+-    mesh_ctx.s1g_operating_class = (uint8_t)chan->global_operating_class;
+-    mesh_ctx.s1g_primary_chan = args->s1g_chan_num;
+-    mesh_ctx.s1g_centre_chan = args->s1g_chan_num;
++    const struct ie_s1g_operation *operation =
++        umac_interface_get_current_s1g_operation_info(umacd);
++    mesh_ctx.s1g_op_chan_width = 0;
++    DOT11_S1G_OP_CHAN_WIDTH_SET_PRI_CHAN_WIDTH(mesh_ctx.s1g_op_chan_width,
++                                              operation->primary_channel_width_mhz == 1);
++    DOT11_S1G_OP_CHAN_WIDTH_SET_OP_CHAN_WIDTH(mesh_ctx.s1g_op_chan_width,
++                                             operation->operation_channel_width_mhz - 1);
++    DOT11_S1G_OP_CHAN_WIDTH_SET_PRI_CHAN_LOC(mesh_ctx.s1g_op_chan_width,
++                                            operation->primary_1mhz_channel_loc);
++    DOT11_S1G_OP_CHAN_WIDTH_SET_NO_MCS10(mesh_ctx.s1g_op_chan_width,
++                                       operation->recommend_no_mcs10);
++    mesh_ctx.s1g_operating_class = operation->operating_class;
++    mesh_ctx.s1g_primary_chan = operation->primary_channel_number;
++    mesh_ctx.s1g_centre_chan = operation->operating_channel_index;
+     mesh_ctx.active = true;
+ 
+     /* Host-side MBSS state for mgmt/data TX (mirrors umac_ibss_start): a "common" stad
+@@ -4083,6 +4286,14 @@ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args)
+     mesh_ctx.group_tx_key_installed = true;
+ #endif
+ 
++    if (!mm_mac_addr_is_zero(mesh_ctx.bootstrap_peer) &&
++        !umac_core_register_timeout(umacd, 500, umac_mesh_bootstrap_peer, umacd, NULL))
++    {
++        MMLOG_ERR("MESH: bootstrap timer registration failed\n");
++        status = MMWLAN_ERROR;
++        goto fail;
++    }
++
+     /* P1 is beacon-only: do NOT signal link-up. Bringing the netif up makes lwIP
+      * immediately TX (IPv6 RS / mDNS) through the mesh vif, but the mesh DATA path
+      * (4-address forwarding) isn't configured yet — that crashes in
+diff --git a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.h b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.h
+index 39be65e..702a044 100644
+--- a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.h
++++ b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.h
+@@ -69,6 +69,16 @@ struct mmwlan_mesh_args
+     uint16_t beacon_interval_tu;
+     /** Maximum number of mesh peer links (firmware limit applies). */
+     uint8_t max_plinks;
++    /** SAE passphrase. Empty preserves the example's legacy default. Copied at start. */
++    char passphrase[64];
++    /** Primary width (1 or 2 MHz); zero preserves the regulatory-list default. */
++    uint8_t primary_bw_mhz;
++    /** Primary 1 MHz index inside the operating channel, used with explicit width. */
++    uint8_t primary_1mhz_chan_idx;
++    /** Use SAE Hash-to-Element rather than hunting-and-pecking. */
++    bool sae_h2e;
++    /** Optional known peer to bootstrap; all-zero uses beacon discovery only. */
++    uint8_t bootstrap_peer[6];
+ };
+ 
+ /**
+@@ -82,6 +92,9 @@ struct mmwlan_mesh_args
+  */
+ enum mmwlan_status mmwlan_mesh_start(const struct mmwlan_mesh_args *args);
+ 
++/** On-device SAE two-party commit/confirm test, without booting the radio. */
++int mmwlan_mesh_sae_selftest(bool h2e);
++
+ /** Tear down the mesh interface (MESH_CONFIG(STOP) + remove vif). */
+ enum mmwlan_status mmwlan_mesh_stop(void);
+ 
+diff --git a/components/mm-iot-sdk/framework/morselib/src/umac/supplicant_shim/bip.c b/components/mm-iot-sdk/framework/morselib/src/umac/supplicant_shim/bip.c
+index 566749f..6d448e8 100644
+--- a/components/mm-iot-sdk/framework/morselib/src/umac/supplicant_shim/bip.c
++++ b/components/mm-iot-sdk/framework/morselib/src/umac/supplicant_shim/bip.c
+@@ -96,19 +96,24 @@ bool bip_is_valid(struct umac_sta_data *stad,
+         return false;
+     }
+ 
+-    if (umac_keys_get_key_type(stad, le16toh(mmie->key_id)) != UMAC_KEY_TYPE_IGTK)
++    uint16_t key_id = le16toh(mmie->key_id);
++    if (key_id != 4 && key_id != 5)
++    {
++        return false; /* Validate before native key getters index the keychain. */
++    }
++    if (umac_keys_get_key_type(stad, key_id) != UMAC_KEY_TYPE_IGTK)
+     {
+         MMLOG_INF("Unsupported key type for BIP.");
+         return false;
+     }
+ 
+-    if (umac_keys_get_key_len(stad, le16toh(mmie->key_id)) > MAX_SUPPORTED_KEY_LEN)
++    if (umac_keys_get_key_len(stad, key_id) > MAX_SUPPORTED_KEY_LEN)
+     {
+         MMLOG_WRN("Unsupported Key length given.");
+         return false;
+     }
+ 
+-    if (bip_generate_mic(umac_keys_get_key_data(stad, le16toh(mmie->key_id)),
++    if (bip_generate_mic(umac_keys_get_key_data(stad, key_id),
+                          header,
+                          data,
+                          data_len,
+@@ -130,7 +135,7 @@ bool bip_is_valid(struct umac_sta_data *stad,
+     uint64_t packet_number = parse_mmie_packet_number(mmie->sequence_number);
+     enum mmwlan_status status =
+         umac_keys_check_and_update_rx_replay(stad,
+-                                             mmie->key_id,
++                                             key_id,
+                                              packet_number,
+                                              UMAC_KEY_RX_COUNTER_SPACE_DEFAULT);
+     if (status != MMWLAN_SUCCESS)
+diff --git a/components/mm-iot-sdk/framework/src/hostap/mesh_sae.c b/components/mm-iot-sdk/framework/src/hostap/mesh_sae.c
+index 7910670..c182eee 100644
+--- a/components/mm-iot-sdk/framework/src/hostap/mesh_sae.c
++++ b/components/mm-iot-sdk/framework/src/hostap/mesh_sae.c
+@@ -17,10 +17,8 @@
+ #include "utils/wpabuf.h"
+ #include "hostap_morse_common.h" /* the mmint_* mangle (wpabuf_* -> mmint_wpabuf_*, etc.) */
+ 
+-/* Fixed mesh SAE policy (P3): group 19 (ECC P-256), hunting-and-pecking PWE (h2e=0). Match the Linux
+- * peer's config for cross-vendor interop (P3d). */
++/* Group 19 (ECC P-256), with the caller selecting H2E or hunting-and-pecking. */
+ #define MESH_SAE_GROUP 19
+-#define MESH_SAE_H2E   0
+ 
+ /* Allocate a per-peer SAE protocol instance (heap; struct sae_data embeds a tmp heap + bignums). */
+ void *mesh_sae_alloc(void)
+@@ -42,6 +40,7 @@ void mesh_sae_free(void *handle)
+  * dragonfly PWE is derived here (sae_prepare_commit). Returns 0 on success; *out_len = body length. */
+ int mesh_sae_build_commit(void *handle, const uint8_t *our_mac, const uint8_t *peer_mac,
+                           const char *password, size_t password_len,
++                          const uint8_t *mesh_id, size_t mesh_id_len, bool h2e,
+                           uint8_t *out, size_t out_cap, size_t *out_len)
+ {
+     struct sae_data *sae = handle;
+@@ -52,7 +51,18 @@ int mesh_sae_build_commit(void *handle, const uint8_t *our_mac, const uint8_t *p
+     {
+         return -1;
+     }
+-    if (sae_prepare_commit(our_mac, peer_mac, (const u8 *)password, password_len, sae) != 0)
++    if (h2e)
++    {
++        int groups[] = { MESH_SAE_GROUP, 0 };
++        struct sae_pt *pt = sae_derive_pt(groups, mesh_id, mesh_id_len,
++                                         (const u8 *)password, password_len, NULL, 0);
++        if (pt == NULL) return -1;
++        int prepared = sae_prepare_commit_pt(sae, pt, our_mac, peer_mac, NULL, NULL);
++        sae_deinit_pt(pt);
++        if (prepared != 0) return -1;
++    }
++    else if (sae_prepare_commit(our_mac, peer_mac, (const u8 *)password,
++                                password_len, sae) != 0)
+     {
+         return -1;
+     }
+@@ -81,7 +91,7 @@ int mesh_sae_process_commit(void *handle, const uint8_t *body, size_t len)
+     int allowed_groups[] = { MESH_SAE_GROUP, 0 };
+     int ie_offset = 0;
+ 
+-    if (sae_parse_commit(sae, body, len, &token, &token_len, allowed_groups, MESH_SAE_H2E,
++    if (sae_parse_commit(sae, body, len, &token, &token_len, allowed_groups, sae->h2e,
+                          &ie_offset) != WLAN_STATUS_SUCCESS)
+     {
+         return -1;
+@@ -102,7 +112,7 @@ int mesh_sae_process_commit(void *handle, const uint8_t *body, size_t len)
+  * needs no PWE (sae_prepare_commit) for these checks, and on a fresh instance (state == SAE_NOTHING) its
+  * reflection branch (sae.c:1911, state == SAE_ACCEPTED) is skipped, so it does NOT touch own_commit_scalar.
+  * Parse args are byte-identical to mesh_sae_process_commit so any Commit that path accepts also passes. */
+-int mesh_sae_validate_commit(const uint8_t *body, size_t len)
++int mesh_sae_validate_commit(const uint8_t *body, size_t len, bool h2e)
+ {
+     struct sae_data *scratch = os_zalloc(sizeof(struct sae_data));
+     const u8 *token = NULL;
+@@ -116,7 +126,7 @@ int mesh_sae_validate_commit(const uint8_t *body, size_t len)
+         return -1; /* OOM -> keep the link (a genuine restart recovers on its next Commit retransmit) */
+     }
+     if (sae_set_group(scratch, MESH_SAE_GROUP) == 0 &&
+-        sae_parse_commit(scratch, body, len, &token, &token_len, allowed_groups, MESH_SAE_H2E,
++        sae_parse_commit(scratch, body, len, &token, &token_len, allowed_groups, h2e,
+                          &ie_offset) == WLAN_STATUS_SUCCESS)
+     {
+         ok = 0;
+diff --git a/components/mm-iot-sdk/framework/tools/metadata/protected_syms.txt b/components/mm-iot-sdk/framework/tools/metadata/protected_syms.txt
+index 8e15a2f..ac2c3ec 100644
+--- a/components/mm-iot-sdk/framework/tools/metadata/protected_syms.txt
++++ b/components/mm-iot-sdk/framework/tools/metadata/protected_syms.txt
+@@ -19,3 +19,5 @@ setvbuf
+ mm_hexdump
+ morse_xtal_init_delay
+ esp_mesh_ccm_selftest
++
++mmwlan_mesh_sae_selftest
+diff --git a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/mesh_channel.h b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/mesh_channel.h
+new file mode 100644
+index 0000000..be5a19a
+--- /dev/null
++++ b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/mesh_channel.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++#include <stdint.h>
++
++/* IEEE 802.11 S1G Frame Control BSS BW subfield (bits 11..13).
++ * Call with a valid regulatory operating width and a 1 or 2 MHz primary.
++ * Reference values: Morse Linux 1.16.4 dot11ah/dot11ah.h:277..316.
++ */
++static inline uint16_t mesh_beacon_bss_bw_bits(uint8_t primary, uint8_t operating)
++{
++    if (primary == operating) return 0x0800;
++    unsigned code = primary == 2 ? 1 : 0;
++    for (unsigned width = 2; width < operating; width *= 2) code += 2;
++    return (uint16_t)(code << 11);
++}
