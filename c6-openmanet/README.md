@@ -20,9 +20,13 @@ The port defaults to mesh ID `R-Mesh`, US S1G channel 26 and legacy SAE. The boo
 
 ## Web configuration
 
-Connect to the C6’s saved Wi-Fi AP and open [http://192.168.4.1](http://192.168.4.1). The page offers English, Español and 中文. Set the HaLow mesh name and passphrase, client AP name and passphrase, and HaLow country code. The firmware checks the country against its regulatory database. Blank passphrase fields preserve the saved values.
+Connect to the C6’s saved Wi-Fi AP and open [http://192.168.4.1](http://192.168.4.1). The page offers English, Español and 中文. Set the HaLow mesh name and passphrase, client AP name and passphrase, and HaLow country code. The width and channel dropdowns use the selected country’s regulatory channel list. Select the operating width first, then the gateway channel and center frequency. The primary width is 1 MHz at index 0. The tested US gateway uses operating channel 26 at 915 MHz with 2 MHz bandwidth. Blank passphrase fields preserve the saved values.
 
-**Save and restart** writes the settings to NVS and reboots the bridge. Reconnect using the saved AP credentials. The local page is available while the bridge waits for upstream DHCP. On the tested C6, the firmware reported the AP and HTTP server running within one second of boot, and an upstream lease at 77 seconds. Browser save and reconnect still need end-to-end verification.
+**Save and restart** writes the settings to NVS and reboots the bridge. Reconnect using the saved AP credentials. The local page is available while the bridge waits for upstream DHCP. On the tested C6, the firmware reported the AP and HTTP server running within one second of boot, and an upstream lease at 77 seconds. A subsequent bench test reproduced a startup watchdog stall after a software restart. Web saves now use a short timer wake. The AP returned and a Wi-Fi client reconnected within 29 seconds in the validation run.
+
+### Local page works but internet is unavailable
+
+The AP can accept clients before the mesh has an upstream lease. On the serial console, check `Upstream IP`, gateway, `Upstream DNS`, and `AP DHCP DNS`. In one post-save run a client was connected while the upstream address and DNS were still zero after two minutes. A later reading showed an upstream address, default route, and DNS. If a client joined early and still cannot resolve names after those values appear, reconnect it to refresh its DHCP settings. End-to-end internet recovery on that client still needs confirmation.
 
 ## Sources and layout
 
@@ -68,7 +72,7 @@ with a bare `idf.py build`.
 
 ## AP credentials and flashing
 
-On first boot the application reads `ap_ssid` and `ap_pass` from the `bridge` NVS namespace. Provision these with your existing bridge firmware before switching applications. The AP requires a valid saved passphrase of 8–63 bytes. Subsequent web saves use the versioned `web_cfg_v1` entry in the same namespace.
+On first boot the application reads `ap_ssid` and `ap_pass` from the `bridge` NVS namespace. Provision these with your existing bridge firmware before switching applications. The AP requires a valid saved passphrase of 8–63 bytes. The current firmware loads previous `web_cfg_v1` settings and writes `web_cfg_v2` on save to persist the selected channel.
 Review partition compatibility and preserve the original flash/NVS before
 flashing; a fresh chip needs provisioning. Do not erase flash to troubleshoot
 AP visibility, because that deletes saved credentials.

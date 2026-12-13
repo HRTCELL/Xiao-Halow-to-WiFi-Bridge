@@ -187,7 +187,7 @@ void app_main(void)
     memcpy(args.mesh_id, mesh_id, strlen(mesh_id));
     args.mesh_id_len = strlen(mesh_id);
     strlcpy(args.passphrase, bridge_settings.mesh_pass, sizeof(args.passphrase));
-    args.s1g_chan_num = bridge_channel(channels, s_isolated_probe ? 10 : 26);
+    args.s1g_chan_num = bridge_channel(channels, s_isolated_probe ? 10 : bridge_settings.channel);
     args.primary_bw_mhz = 1;
     args.primary_1mhz_chan_idx = 0;
     /* The observed gateway mesh Commits use status 0. Its native mesh SAE

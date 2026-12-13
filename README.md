@@ -24,7 +24,8 @@ This project is based on the **Morse Micro MM-IoT-SDK v2.10.4**, which provides 
 
 1. Connect to the C6’s saved 2.4 GHz Wi-Fi network. The setup page is available before the HaLow mesh gets an upstream address.
 2. Open [http://192.168.4.1](http://192.168.4.1). Choose **English**, **Español**, or **中文**. You can edit the HaLow mesh name and passphrase, Wi-Fi AP name and passphrase, and HaLow country code.
-3. Leave either passphrase blank to keep its saved value. Select **Save and restart**, then reconnect using the AP name and passphrase you saved.
+3. Select the HaLow country, then match the **mesh operating width** and **operating channel** to your gateway. Each channel shows its center frequency. The tested US gateway uses 2 MHz, channel 26 (915 MHz).
+4. Leave either passphrase blank to keep its saved value. Select **Save and restart**, then reconnect using the AP name and passphrase you saved. The C6 wakes automatically after saving. Internet access requires an upstream DHCP lease and working DNS.
 
 A fresh board needs AP credentials provisioned before the settings page is reachable. For wiring, provisioning and build instructions, see the [C6 OpenMANET guide](c6-openmanet/README.md).
 

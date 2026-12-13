@@ -1,19 +1,21 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
+#include <stdio.h>
 #include "bridge_settings.h"
 #include "mesh_credentials.h"
 #include "mmregdb.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "esp_system.h"
+#include "esp_sleep.h"
 #include "nvs.h"
 #include "lwip/sockets.h"
 #include "cJSON.h"
 
 bridge_settings_t bridge_settings = {
     .mesh = "R-Mesh", .mesh_pass = C6_MESH_PASSWORD,
-    .ap = "XIAO_C6_RMESH", .country = CONFIG_HALOW_COUNTRY_CODE, .lang = "en"
+    .ap = "XIAO_C6_RMESH", .country = CONFIG_HALOW_COUNTRY_CODE, .lang = "en", .channel = 26
 };
 
 esp_err_t bridge_settings_load(void)
@@ -23,8 +25,14 @@ esp_err_t bridge_settings_load(void)
     if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
     if (err != ESP_OK) return err;
     size_t n = sizeof(bridge_settings);
-    err = nvs_get_blob(h, "web_cfg_v1", &bridge_settings, &n);
+    err = nvs_get_blob(h, "web_cfg_v2", &bridge_settings, &n);
     if (err == ESP_OK && n != sizeof(bridge_settings)) err = ESP_ERR_INVALID_SIZE;
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        const size_t legacy_size = offsetof(bridge_settings_t, channel);
+        n = legacy_size;
+        err = nvs_get_blob(h, "web_cfg_v1", &bridge_settings, &n);
+        if (err == ESP_OK && n != legacy_size) err = ESP_ERR_INVALID_SIZE;
+    }
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         n = sizeof(bridge_settings.ap);
         err = nvs_get_str(h, "ap_ssid", bridge_settings.ap, &n);
@@ -71,10 +79,35 @@ static bool ap_request(httpd_req_t *req)
         (!strcmp(host,"192.168.4.1") || !strcmp(host,"192.168.4.1:80"));
 }
 
+static esp_err_t channel_options(httpd_req_t *req)
+{
+    char query[32], country[4];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "country", country, sizeof(country)) != ESP_OK ||
+        strlen(country) != 2)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid country");
+    const struct mmwlan_s1g_channel_list *list =
+        mmwlan_lookup_regulatory_domain(get_regulatory_db(), country);
+    if (!list) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown country");
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr_chunk(req, "[");
+    for (unsigned i = 0; err == ESP_OK && i < list->num_channels; ++i) {
+        const struct mmwlan_s1g_channel *ch = &list->channels[i];
+        char row[96];
+        snprintf(row, sizeof(row), "%s{\"channel\":%u,\"width\":%u,\"hz\":%lu}",
+                 i ? "," : "", ch->s1g_chan_num, ch->bw_mhz, (unsigned long)ch->centre_freq_hz);
+        err = httpd_resp_sendstr_chunk(req, row);
+    }
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, "]");
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, NULL);
+    return err;
+}
+
 static esp_err_t handle(httpd_req_t *req)
 {
     if (!ap_request(req)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "AP only");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (req->user_ctx) return channel_options(req);
     if (!strcmp(req->uri, "/")) {
         extern const char html[] asm("_binary_settings_html_start");
         httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -83,7 +116,9 @@ static esp_err_t handle(httpd_req_t *req)
     if (req->method == HTTP_GET) {
         cJSON *obj = cJSON_CreateObject();
         char *json = NULL;
-        if (obj && cJSON_AddStringToObject(obj,"mesh",bridge_settings.mesh) &&
+        int active = bridge_channel(mmwlan_lookup_regulatory_domain(get_regulatory_db(),
+                                   bridge_settings.country), bridge_settings.channel);
+        if (obj && cJSON_AddNumberToObject(obj,"channel",active) && cJSON_AddStringToObject(obj,"mesh",bridge_settings.mesh) &&
             cJSON_AddStringToObject(obj,"ap",bridge_settings.ap) &&
             cJSON_AddStringToObject(obj,"country",bridge_settings.country) &&
             cJSON_AddStringToObject(obj,"lang",bridge_settings.lang)) json = cJSON_PrintUnformatted(obj);
@@ -118,22 +153,43 @@ static esp_err_t handle(httpd_req_t *req)
         valid = value && strlen(value) < fields[i].cap && (*value || fields[i].password);
         if (valid && *value) strcpy(fields[i].out,value);
     }
+    const struct mmwlan_s1g_channel_list *list =
+        mmwlan_lookup_regulatory_domain(get_regulatory_db(), next.country);
+    const cJSON *number = cJSON_GetObjectItemCaseSensitive(obj, "channel");
+    const cJSON *width = cJSON_GetObjectItemCaseSensitive(obj, "width");
+    if (number || width) {
+        bool matched = false;
+        if (list && cJSON_IsNumber(number) && cJSON_IsNumber(width)) {
+            for (unsigned i = 0; i < list->num_channels; ++i) {
+                const struct mmwlan_s1g_channel *ch = &list->channels[i];
+                if (number->valuedouble == ch->s1g_chan_num && width->valuedouble == ch->bw_mhz) {
+                    next.channel = ch->s1g_chan_num;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        valid = valid && matched;
+    } else if (list) {
+        next.channel = bridge_channel(list, next.channel);
+    }
     cJSON_Delete(obj);
     valid = valid && strlen(next.ap_pass) >= 8 && strlen(next.country) == 2 &&
         (!strcmp(next.lang,"en") || !strcmp(next.lang,"es") || !strcmp(next.lang,"zh")) &&
-        bridge_channel(mmwlan_lookup_regulatory_domain(get_regulatory_db(),next.country),26) >= 0;
+        bridge_channel(list, next.channel) >= 0;
     if (!valid) return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid settings");
     nvs_handle_t h;
     esp_err_t err = nvs_open("bridge", NVS_READWRITE, &h);
     if (err == ESP_OK) {
-        err = nvs_set_blob(h,"web_cfg_v1",&next,sizeof(next));
+        err = nvs_set_blob(h,"web_cfg_v2",&next,sizeof(next));
         if (err == ESP_OK) err = nvs_commit(h);
         nvs_close(h);
     }
     if (err != ESP_OK) return httpd_resp_send_500(req);
     httpd_resp_sendstr(req,"OK");
     vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
+    // Restart from timer wake so the C6 peripherals are reinitialized as well.
+    esp_deep_sleep(250000);
     return ESP_OK;
 }
 
@@ -146,6 +202,7 @@ void bridge_web_start(void)
     if (err == ESP_OK) {
         const httpd_uri_t routes[] = {
             {.uri="/",.method=HTTP_GET,.handler=handle},
+            {.uri="/channels",.method=HTTP_GET,.handler=handle,.user_ctx=(void *)"channels"},
             {.uri="/settings",.method=HTTP_GET,.handler=handle},
             {.uri="/settings",.method=HTTP_POST,.handler=handle}
         };

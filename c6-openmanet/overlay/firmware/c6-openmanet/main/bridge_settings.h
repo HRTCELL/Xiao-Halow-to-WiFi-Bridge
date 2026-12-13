@@ -4,6 +4,7 @@
 
 typedef struct {
     char mesh[33], mesh_pass[64], ap[33], ap_pass[64], country[3], lang[3];
+    uint8_t channel;
 } bridge_settings_t;
 
 extern bridge_settings_t bridge_settings;
