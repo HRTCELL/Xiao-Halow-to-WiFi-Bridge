@@ -1,7 +1,8 @@
 idf_component_register(
-    SRCS "app_main.c" "batadv.c" "node_bridge.c"
+    SRCS "app_main.c" "batadv.c" "node_bridge.c" "bridge_settings.c"
+    EMBED_TXTFILES "settings.html"
     INCLUDE_DIRS "."
-    REQUIRES halow nvs_flash esp_wifi esp_netif esp_event esp_timer esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_spi lwip
+    REQUIRES esp_http_server json halow nvs_flash esp_wifi esp_netif esp_event esp_timer esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_spi lwip
 )
 if(NOT DEFINED C6_MESH_CREDENTIALS OR NOT EXISTS "${C6_MESH_CREDENTIALS}/mesh_credentials.h")
     message(FATAL_ERROR "Set C6_MESH_CREDENTIALS to the private directory containing mesh_credentials.h")

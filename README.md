@@ -20,6 +20,14 @@ This project is based on the **Morse Micro MM-IoT-SDK v2.10.4**, which provides 
   - (1 blink = connected, 3 blinks = disconnected)
 - **DNS forwarding** — Integrated UDP 53 forwarder for client internet access.
 
+## Configure the experimental C6 OpenMANET bridge
+
+1. Connect to the C6’s saved 2.4 GHz Wi-Fi network. The setup page is available before the HaLow mesh gets an upstream address.
+2. Open [http://192.168.4.1](http://192.168.4.1). Choose **English**, **Español**, or **中文**. You can edit the HaLow mesh name and passphrase, Wi-Fi AP name and passphrase, and HaLow country code.
+3. Leave either passphrase blank to keep its saved value. Select **Save and restart**, then reconnect using the AP name and passphrase you saved.
+
+A fresh board needs AP credentials provisioned before the settings page is reachable. For wiring, provisioning and build instructions, see the [C6 OpenMANET guide](c6-openmanet/README.md).
+
 ## Hardware
 
 - **Seeed Studio XIAO ESP32-C6** (Recommended) or **ESP32-S3**

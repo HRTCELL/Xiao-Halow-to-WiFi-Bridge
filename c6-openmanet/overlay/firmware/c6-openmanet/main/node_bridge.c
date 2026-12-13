@@ -16,6 +16,7 @@
 #include "mmwlan_stats.h"
 #include "batadv.h"
 #include "node_bridge.h"
+#include "bridge_settings.h"
 
 #define RX_MAX 1600
 #define RX_DEPTH 24
@@ -28,7 +29,7 @@ static bool s_ap_running;
 static uint32_t s_rx_dropped;
 
 struct rx_frame { size_t len; uint8_t data[]; };
-static void start_ap(void);
+
 
 static esp_err_t link_send(const uint8_t *frame, size_t len)
 {
@@ -112,8 +113,6 @@ static void got_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
     ESP_ERROR_CHECK(esp_netif_set_default_netif(s_bat));
     ESP_LOGI(TAG, "bat0 DHCP " IPSTR " gateway " IPSTR,
              IP2STR(&event->ip_info.ip), IP2STR(&event->ip_info.gw));
-    /* Start client Wi-Fi only after the mesh has provided an upstream lease. */
-    if (!s_ap) start_ap();
     esp_netif_dns_info_t dns;
     if (s_ap && esp_netif_get_dns_info(s_bat, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&
         dns.ip.type == ESP_IPADDR_TYPE_V4 && dns.ip.u_addr.ip4.addr) {
@@ -150,18 +149,10 @@ static void ap_client_event(void *arg, esp_event_base_t base, int32_t id, void *
     }
 }
 
-static void start_ap(void)
+void node_bridge_start_ap(void)
 {
-    char ssid[33] = "XIAO_C6_RMESH";
-    char pass[65] = "";
-    nvs_handle_t h;
-    if (nvs_open("bridge", NVS_READONLY, &h) == ESP_OK) {
-        size_t n = sizeof(ssid);
-        nvs_get_str(h, "ap_ssid", ssid, &n);
-        n = sizeof(pass);
-        nvs_get_str(h, "ap_pass", pass, &n);
-        nvs_close(h);
-    }
+    const char *ssid = bridge_settings.ap;
+    const char *pass = bridge_settings.ap_pass;
     /* Require an existing valid AP key; never silently create an open AP. */
     if (!ssid[0] || strlen(pass) < 8 || strlen(pass) > 63) {
         ESP_LOGE(TAG, "Saved AP SSID/key missing or invalid; AP disabled");
@@ -200,8 +191,9 @@ static void start_ap(void)
     ap.ap.ssid_len = strlen(ssid);
     memcpy(ap.ap.password, pass, strlen(pass));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-    memset(pass, 0, sizeof(pass));
+    memset(ap.ap.password, 0, sizeof(ap.ap.password));
     ESP_ERROR_CHECK(esp_wifi_start());
+    bridge_web_start();
     ESP_LOGI(TAG, "Client AP %s at 192.168.4.1; NAPT upstream is bat0", ssid);
 }
 

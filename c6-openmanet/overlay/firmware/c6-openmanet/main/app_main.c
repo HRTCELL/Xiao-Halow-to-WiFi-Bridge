@@ -23,6 +23,7 @@
 #include "umac/mesh/umac_mesh.h"
 #include "mesh_credentials.h"
 #include "node_bridge.h"
+#include "bridge_settings.h"
 
 static const char *TAG = "c6-mesh";
 static bool s_isolated_probe;
@@ -130,6 +131,7 @@ void app_main(void)
     ESP_LOGI(TAG, "C6 OpenMANET bring-up; reset_reason=%d%s", (int)esp_reset_reason(),
              esp_reset_reason() == ESP_RST_BROWNOUT ? " (brownout)" : "");
     ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(bridge_settings_load());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(esp_netif_init());
     if (esp_mesh_ccm_selftest() != 0) {
@@ -165,8 +167,9 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(1500));
         reboot_paused();
     }
+    if (!s_isolated_probe && !s_peer_only) node_bridge_start_ap();
     const struct mmwlan_s1g_channel_list *channels =
-        mmwlan_lookup_regulatory_domain(get_regulatory_db(), CONFIG_HALOW_COUNTRY_CODE);
+        mmwlan_lookup_regulatory_domain(get_regulatory_db(), bridge_settings.country);
     if (!channels || mmwlan_set_channel_list(channels) != MMWLAN_SUCCESS) {
         ESP_LOGE(TAG, "Regulatory setup failed; radio remains paused");
         return;
@@ -180,11 +183,11 @@ void app_main(void)
     mac[0] = (mac[0] | 2) & 0xfe;
     struct mmwlan_mesh_args args = { 0 };
     memcpy(args.if_addr, mac, sizeof(mac));
-    const char *mesh_id = s_isolated_probe ? "C6-DIAGNOSTIC" : "R-Mesh";
+    const char *mesh_id = s_isolated_probe ? "C6-DIAGNOSTIC" : bridge_settings.mesh;
     memcpy(args.mesh_id, mesh_id, strlen(mesh_id));
     args.mesh_id_len = strlen(mesh_id);
-    strlcpy(args.passphrase, C6_MESH_PASSWORD, sizeof(args.passphrase));
-    args.s1g_chan_num = s_isolated_probe ? 10 : 26;
+    strlcpy(args.passphrase, bridge_settings.mesh_pass, sizeof(args.passphrase));
+    args.s1g_chan_num = bridge_channel(channels, s_isolated_probe ? 10 : 26);
     args.primary_bw_mhz = 1;
     args.primary_1mhz_chan_idx = 0;
     /* The observed gateway mesh Commits use status 0. Its native mesh SAE
@@ -196,13 +199,14 @@ void app_main(void)
     }
     args.beacon_interval_tu = 1000;
     args.max_plinks = 4;
-    ESP_LOGI(TAG, "Starting SAE %s on US channel %u, TX cap %d dBm",
-             mesh_id, (unsigned)args.s1g_chan_num, CONFIG_C6_MESH_TX_DBM);
+    ESP_LOGI(TAG, "Starting SAE %s on %s channel %u, TX cap %d dBm",
+             mesh_id, bridge_settings.country, (unsigned)args.s1g_chan_num, CONFIG_C6_MESH_TX_DBM);
     ESP_LOGI(TAG, "SAE PWE=%s", args.sae_h2e ? "H2E" : "hunting-and-pecking");
     enum mmwlan_status st = mmwlan_mesh_start(&args);
     memset(args.passphrase, 0, sizeof(args.passphrase));
     if (st != MMWLAN_SUCCESS) {
         ESP_LOGE(TAG, "mesh start failed: %d", (int)st);
+        if (!s_isolated_probe && !s_peer_only) return;
         vTaskDelay(pdMS_TO_TICKS(1000));
         reboot_paused();
     }

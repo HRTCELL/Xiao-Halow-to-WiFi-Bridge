@@ -10,18 +10,19 @@ the bridge examples elsewhere in this repository or require gateway changes.
 On the original C6, encrypted ESTAB at both endpoints, BATMAN neighbor/originator
 visibility, DHCP, and gateway ICMP passed (20/20 replies in one follow-up).
 Automatic boot, persistent USB pause, reset recovery and AP visibility/association
-were verified. Client internet/NAPT traffic still needs confirmation. Full-size
+were verified. A Wi-Fi client also completed browser downloads and an email upload through the bridge. Full-size
 and multicast traffic, complete PMF/BIP parity, and independent on-air byte parity
 remain unverified. No spare monitor radio was available; the production gateway
 was not repurposed as a sniffer. Host parser/BIP tests use primitive test doubles
 and do not independently validate cryptography.
 
-This is currently a site-specific port: `app_main.c` selects mesh ID `R-Mesh`,
-US S1G channel 26 (915 MHz, 2 MHz operation, 1 MHz primary/index 0), legacy SAE,
-and bootstrap peer `9c:04:b6:46:07:67`. Review those source settings for your mesh
-and regulatory domain before building. The client AP uses channel 6, at most
-four clients, and `192.168.4.1`. AP startup waits for upstream DHCP; observed
-lease delays were roughly 19–86 seconds.
+The port defaults to mesh ID `R-Mesh`, US S1G channel 26 and legacy SAE. The bootstrap peer is set in `app_main.c`. The client AP uses Wi-Fi channel 6 and supports up to four clients.
+
+## Web configuration
+
+Connect to the C6’s saved Wi-Fi AP and open [http://192.168.4.1](http://192.168.4.1). The page offers English, Español and 中文. Set the HaLow mesh name and passphrase, client AP name and passphrase, and HaLow country code. The firmware checks the country against its regulatory database. Blank passphrase fields preserve the saved values.
+
+**Save and restart** writes the settings to NVS and reboots the bridge. Reconnect using the saved AP credentials. The local page is available while the bridge waits for upstream DHCP. On the tested C6, the firmware reported the AP and HTTP server running within one second of boot, and an upstream lease at 77 seconds. Browser save and reconnect still need end-to-end verification.
 
 ## Sources and layout
 
@@ -67,10 +68,7 @@ with a bare `idf.py build`.
 
 ## AP credentials and flashing
 
-This application reuses existing NVS strings in namespace `bridge`: `ap_ssid`
-and `ap_pass` (8–63 bytes). It does not provide a provisioning UI or set a default
-password. Provision these with your existing bridge firmware before switching
-applications. If the password is missing/invalid the AP remains disabled.
+On first boot the application reads `ap_ssid` and `ap_pass` from the `bridge` NVS namespace. Provision these with your existing bridge firmware before switching applications. The AP requires a valid saved passphrase of 8–63 bytes. Subsequent web saves use the versioned `web_cfg_v1` entry in the same namespace.
 Review partition compatibility and preserve the original flash/NVS before
 flashing; a fresh chip needs provisioning. Do not erase flash to troubleshoot
 AP visibility, because that deletes saved credentials.
@@ -118,6 +116,6 @@ Keep those gaps explicit when evaluating this experimental port.
 
 The tested board used `CONFIG_MM_RESET_N=0` and a 40 MHz SPI clock. The board overlay defaults to reset GPIO1. Select the reset pin that matches your wiring before building. Both optional SPI diagnostics were disabled on the tested build.
 
-The bridge starts DHCP when BATMAN learns a route, with a five-second discovery fallback. Its Wi-Fi AP starts after the upstream lease arrives. One run obtained a lease 39 seconds after boot. On another boot the AP appeared after 115 seconds.
+The bridge starts DHCP when BATMAN learns a route, with a five-second discovery fallback. In this earlier firmware checkpoint, the Wi-Fi AP started after the upstream lease arrived. One run obtained a lease 39 seconds after boot. On another boot the AP appeared after 115 seconds.
 
 A client completed downloads and an email upload. Ookla completed over a VPN but repeatedly failed on the direct path. A separate serial capture recorded radio sends taking up to one second for 86-byte frames and a 366 ms receive-side mesh lock wait. The cause of the speed-test failure remains under investigation.
