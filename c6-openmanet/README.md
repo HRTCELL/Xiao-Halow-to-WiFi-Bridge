@@ -113,3 +113,11 @@ python tools/test-c6-channel-encoding.py
 
 Successful builds and host tests do not establish complete PMF or on-air parity.
 Keep those gaps explicit when evaluating this experimental port.
+
+## December 13 bench checkpoint
+
+The tested board used `CONFIG_MM_RESET_N=0` and a 40 MHz SPI clock. The board overlay defaults to reset GPIO1. Select the reset pin that matches your wiring before building. Both optional SPI diagnostics were disabled on the tested build.
+
+The bridge starts DHCP when BATMAN learns a route, with a five-second discovery fallback. Its Wi-Fi AP starts after the upstream lease arrives. One run obtained a lease 39 seconds after boot. On another boot the AP appeared after 115 seconds.
+
+A client completed downloads and an email upload. Ookla completed over a VPN but repeatedly failed on the direct path. A separate serial capture recorded radio sends taking up to one second for 86-byte frames and a 366 ms receive-side mesh lock wait. The cause of the speed-test failure remains under investigation.

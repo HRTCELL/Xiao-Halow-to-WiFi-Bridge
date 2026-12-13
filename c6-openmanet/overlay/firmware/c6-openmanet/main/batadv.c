@@ -243,7 +243,15 @@ static struct batadv_stats s_stats;
 static uint32_t s_crc_table[256];
 static const uint8_t BROADCAST[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
-#define LOCK() xSemaphoreTake(s_lock, portMAX_DELAY)
+static void take_mesh_lock(const char *caller)
+{
+    int64_t start = esp_timer_get_time();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int64_t waited = esp_timer_get_time() - start;
+    if (waited >= 250000)
+        ESP_LOGW(TAG, "mesh lock wait caller=%s ms=%lld", caller, (long long)(waited / 1000));
+}
+#define LOCK() take_mesh_lock(__func__)
 #define UNLOCK() xSemaphoreGive(s_lock)
 
 static inline bool mac_eq(const uint8_t *a, const uint8_t *b) { return memcmp(a, b, 6) == 0; }

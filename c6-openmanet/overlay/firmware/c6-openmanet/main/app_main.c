@@ -113,6 +113,11 @@ static void diagnostic_rx(uint8_t *header, unsigned header_len, uint8_t *payload
 
 void __wrap_mmhal_wlan_hard_reset(void)
 {
+#ifdef C6_SPI_RUNTIME_CLOCK_HZ
+    extern void c6_spi_reset_runtime_clock(void);
+    c6_spi_reset_runtime_clock();
+    ESP_LOGW(TAG, "SPI diagnostic: native clock restored for radio reset");
+#endif
     gpio_set_level(CONFIG_MM_RESET_N, 0);
     vTaskDelay(pdMS_TO_TICKS(8000));
     gpio_set_level(CONFIG_MM_RESET_N, 1);
@@ -201,6 +206,12 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(1000));
         reboot_paused();
     }
+#ifdef C6_SPI_RUNTIME_CLOCK_HZ
+    extern void c6_spi_enable_runtime_clock(void);
+    c6_spi_enable_runtime_clock();
+    ESP_LOGW(TAG, "SPI clock diagnostic: request %u Hz after native initialization",
+             (unsigned)C6_SPI_RUNTIME_CLOCK_HZ);
+#endif
     mmhalow_print_version_info();
     struct mmwlan_vif_channel_info channel;
     if (mmwlan_get_vif_channel_info(MMWLAN_VIF_STA, &channel) == MMWLAN_SUCCESS) {

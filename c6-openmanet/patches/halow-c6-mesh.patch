@@ -1,3 +1,106 @@
+diff --git a/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio.c b/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio.c
+index 82e1954..d62f8e9 100644
+--- a/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio.c
++++ b/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio.c
+@@ -3,6 +3,11 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later OR LicenseRef-MorseMicroCommercial
+  */
+ 
++#include "sdkconfig.h"
++#if CONFIG_C6_MESH_DIAGNOSTICS
++#define MMLOG_LEVEL_OVRD 4
++#endif
++
+ #include "morse_transport.h"
+ #include "driver/morse_driver/hw.h"
+ #include "driver/driver.h"
+@@ -208,6 +213,10 @@ static morse_error_t morse_cmd53_read(enum mmhal_sdio_function function,
+         ret = mmhal_wlan_sdio_cmd53_read(&args);
+         if (ret != 0)
+         {
++#if CONFIG_C6_MESH_DIAGNOSTICS
++            MMLOG_WRN("CMD53 read HAL result=%d blocks=%u block_bytes=%u\n",
++                      ret, (unsigned)args.transfer_length, (unsigned)args.block_size);
++#endif
+             result = MORSE_FAILED;
+             goto exit;
+         }
+@@ -236,6 +245,9 @@ static morse_error_t morse_cmd53_read(enum mmhal_sdio_function function,
+         ret = mmhal_wlan_sdio_cmd53_read(&args);
+         if (ret != 0)
+         {
++#if CONFIG_C6_MESH_DIAGNOSTICS
++            MMLOG_WRN("CMD53 read HAL result=%d bytes=%u\n", ret, (unsigned)args.transfer_length);
++#endif
+             result = MORSE_FAILED;
+         }
+     }
+@@ -277,7 +289,15 @@ static morse_error_t morse_cmd53_write(enum mmhal_sdio_function function,
+             .block_size = block_size,
+         };
+ 
+-        result = mmhal_wlan_sdio_cmd53_write(&write_args) ? MORSE_FAILED : MORSE_SUCCESS;
++        int hal_result = mmhal_wlan_sdio_cmd53_write(&write_args);
++#if CONFIG_C6_MESH_DIAGNOSTICS
++        if (hal_result != 0)
++        {
++            MMLOG_WRN("CMD53 write HAL result=%d blocks=%u block_bytes=%u\n",
++                      hal_result, (unsigned)write_args.transfer_length, (unsigned)write_args.block_size);
++        }
++#endif
++        result = hal_result ? MORSE_FAILED : MORSE_SUCCESS;
+         if (result != MORSE_SUCCESS)
+         {
+             goto exit;
+@@ -304,7 +324,15 @@ static morse_error_t morse_cmd53_write(enum mmhal_sdio_function function,
+             .block_size = 0,
+         };
+ 
+-        result = mmhal_wlan_sdio_cmd53_write(&write_args) ? MORSE_FAILED : MORSE_SUCCESS;
++        int hal_result = mmhal_wlan_sdio_cmd53_write(&write_args);
++#if CONFIG_C6_MESH_DIAGNOSTICS
++        if (hal_result != 0)
++        {
++            MMLOG_WRN("CMD53 write HAL result=%d bytes=%u\n",
++                      hal_result, (unsigned)write_args.transfer_length);
++        }
++#endif
++        result = hal_result ? MORSE_FAILED : MORSE_SUCCESS;
+         if (result != MORSE_SUCCESS)
+         {
+             goto exit;
+diff --git a/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio_spi.c b/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio_spi.c
+index 25b05c1..82f4f99 100644
+--- a/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio_spi.c
++++ b/components/mm-iot-sdk/framework/morselib/src/driver/transport/sdio_spi.c
+@@ -3,6 +3,11 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later OR LicenseRef-MorseMicroCommercial
+  */
+ 
++#include "sdkconfig.h"
++#if CONFIG_C6_MESH_DIAGNOSTICS
++#define MMLOG_LEVEL_OVRD 4
++#endif
++
+ #include "morse_transport.h"
+ #include "mmhal_wlan.h"
+ #include "mmutils.h"
+@@ -443,6 +448,15 @@ MM_WEAK int mmhal_wlan_sdio_cmd(uint8_t cmd_idx, uint32_t arg, uint32_t *rsp)
+         ret = MMHAL_SDIO_OTHER_ERROR;
+     }
+ 
++#if CONFIG_C6_MESH_DIAGNOSTICS
++    if (ret != 0)
++    {
++        MMLOG_WRN("CMD%u response ACK=0x%02x R5=0x%02x HAL result=%d\n",
++                  (unsigned)cmd_idx, (unsigned)response.status,
++                  (unsigned)response.data, ret);
++    }
++#endif
++
+     if (rsp != NULL)
+     {
+         *rsp = response.data;
 diff --git a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c
 index 625b05f..a01660f 100644
 --- a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/umac_mesh.c
@@ -682,6 +785,27 @@ index 8e15a2f..ac2c3ec 100644
  esp_mesh_ccm_selftest
 +
 +mmwlan_mesh_sae_selftest
+diff --git a/components/shims/mmhal_wlan.c b/components/shims/mmhal_wlan.c
+index 716e2d3..c9777b2 100644
+--- a/components/shims/mmhal_wlan.c
++++ b/components/shims/mmhal_wlan.c
+@@ -82,10 +82,14 @@ static void wlan_hal_spi_init(void)
+         printf("spi_bus_initialize failed\n");
+     }
+ 
+-    /* Selected the highest available SPI clock speed that is still below the MM6108's maximum of
+-     * 50MHz */
++    /* Retain the native 40 MHz default; the C6 app can select a lower clock
++     * for controlled transport stability testing. */
+     spi_device_interface_config_t dev_cfg = {
++#if defined(CONFIG_C6_MESH_SPI_MHZ)
++        .clock_speed_hz = CONFIG_C6_MESH_SPI_MHZ * 1000000,
++#else
+         .clock_speed_hz = SPI_MASTER_FREQ_40M,
++#endif
+         .mode = 0,
+         .spics_io_num = -1,
+         .queue_size = 1,
 diff --git a/components/mm-iot-sdk/framework/morselib/src/umac/mesh/mesh_channel.h b/components/mm-iot-sdk/framework/morselib/src/umac/mesh/mesh_channel.h
 new file mode 100644
 index 0000000..be5a19a

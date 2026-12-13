@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
@@ -17,7 +18,7 @@
 #include "node_bridge.h"
 
 #define RX_MAX 1600
-#define RX_DEPTH 12
+#define RX_DEPTH 24
 static const char *TAG = "node-bridge";
 static esp_netif_t *s_bat;
 static esp_netif_t *s_ap;
@@ -26,13 +27,19 @@ static bool s_connected;
 static bool s_ap_running;
 static uint32_t s_rx_dropped;
 
-struct rx_frame { size_t len; uint8_t data[RX_MAX]; };
+struct rx_frame { size_t len; uint8_t data[]; };
 static void start_ap(void);
 
 static esp_err_t link_send(const uint8_t *frame, size_t len)
 {
     if (!s_connected) return ESP_ERR_INVALID_STATE;
-    return mmwlan_tx(frame, len) == MMWLAN_SUCCESS ? ESP_OK : ESP_FAIL;
+    int64_t start = esp_timer_get_time();
+    enum mmwlan_status result = mmwlan_tx(frame, len);
+    int64_t elapsed = esp_timer_get_time() - start;
+    if (elapsed >= 100000)
+        ESP_LOGW(TAG, "radio send ms=%lld bytes=%u status=%d",
+                 (long long)(elapsed / 1000), (unsigned)len, (int)result);
+    return result == MMWLAN_SUCCESS ? ESP_OK : ESP_FAIL;
 }
 
 /* WLAN callbacks must never wait for a queue slot or invoke the TX API. */
@@ -42,7 +49,7 @@ static void mesh_rx(uint8_t *header, unsigned header_len, uint8_t *payload,
     (void)arg;
     if (header_len < 14 || header[12] != 0x43 || header[13] != 0x05 ||
         header_len > RX_MAX || payload_len > RX_MAX - header_len) return;
-    struct rx_frame *f = malloc(sizeof(*f));
+    struct rx_frame *f = malloc(sizeof(*f) + header_len + payload_len);
     if (!f) { s_rx_dropped++; return; }
     f->len = header_len + payload_len;
     memcpy(f->data, header, header_len);
@@ -129,6 +136,20 @@ static void ap_stopped(void *arg, esp_event_base_t base, int32_t id, void *data)
     ESP_LOGW(TAG, "Client AP stopped");
 }
 
+static void ap_client_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base;
+    if (!data) return;
+    if (id == WIFI_EVENT_AP_STACONNECTED) {
+        const wifi_event_ap_staconnected_t *event = data;
+        ESP_LOGI(TAG, "AP client connected aid=%u", (unsigned)event->aid);
+    } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
+        const wifi_event_ap_stadisconnected_t *event = data;
+        ESP_LOGW(TAG, "AP client disconnected aid=%u reason=%u",
+                 (unsigned)event->aid, (unsigned)event->reason);
+    }
+}
+
 static void start_ap(void)
 {
     char ssid[33] = "XIAO_C6_RMESH";
@@ -163,6 +184,10 @@ static void start_ap(void)
                                               ap_started, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STOP,
                                               ap_stopped, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED,
+                                              ap_client_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED,
+                                              ap_client_event, NULL));
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
@@ -217,10 +242,27 @@ esp_err_t node_bridge_start(const uint8_t mesh_mac[6])
 
 void node_bridge_set_link(bool connected)
 {
-    if (!s_bat || connected == s_connected) return;
-    s_connected = connected;
-    if (connected) esp_netif_action_connected(s_bat, NULL, 0, NULL);
-    else esp_netif_action_disconnected(s_bat, NULL, 0, NULL);
+    static int64_t peer_since_us;
+    static bool netif_connected;
+    if (!s_bat) return;
+    if (connected && !s_connected) peer_since_us = esp_timer_get_time();
+    s_connected = connected;  // BATMAN needs the radio link to discover routes.
+    if (connected == netif_connected) return;
+    if (connected) {
+        // Give the first DHCP exchange a return path. Broadcast-only meshes
+        // can still start DHCP after a bounded discovery window.
+        if (esp_timer_get_time() - peer_since_us < 5000000) {
+            struct batadv_originator routes[BATADV_MAX_ORIGINATORS];
+            int count = batadv_get_originators(routes, BATADV_MAX_ORIGINATORS);
+            int i = 0;
+            while (i < count && routes[i].throughput == 0) ++i;
+            if (i == count) return;
+        }
+        esp_netif_action_connected(s_bat, NULL, 0, NULL);
+    } else {
+        esp_netif_action_disconnected(s_bat, NULL, 0, NULL);
+    }
+    netif_connected = connected;
 }
 
 void node_bridge_log_status(void)
@@ -240,6 +282,24 @@ void node_bridge_log_status(void)
         (unsigned long)st.bcast_tx, (unsigned long)st.bcast_rx,
         (unsigned long)st.delivered, (unsigned long)st.link_tx_failed,
         (unsigned long)st.unknown_type);
+    ESP_LOGI(TAG, "BATMAN fragments TX=%lu RX=%lu merged=%lu dropped=%lu",
+        (unsigned long)st.frag_tx, (unsigned long)st.frag_rx,
+        (unsigned long)st.frag_merged, (unsigned long)st.frag_dropped);
+    esp_netif_ip_info_t ip;
+    esp_netif_dns_info_t dns;
+    if (esp_netif_get_ip_info(s_bat, &ip) == ESP_OK) {
+        ESP_LOGI(TAG, "Upstream IP=" IPSTR " mask=" IPSTR " gateway=" IPSTR " default=%u",
+                 IP2STR(&ip.ip), IP2STR(&ip.netmask), IP2STR(&ip.gw),
+                 (unsigned)(esp_netif_get_default_netif() == s_bat));
+    }
+    if (esp_netif_get_dns_info(s_bat, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
+        ESP_LOGI(TAG, "Upstream DNS=" IPSTR, IP2STR(&dns.ip.u_addr.ip4));
+    }
+    if (s_ap && esp_netif_get_dns_info(s_ap, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
+        ESP_LOGI(TAG, "AP DHCP DNS=" IPSTR, IP2STR(&dns.ip.u_addr.ip4));
+    }
     struct mmwlan_stats_umac_data radio;
     if (mmwlan_get_umac_stats(&radio) == MMWLAN_SUCCESS) {
         ESP_LOGI(TAG, "Mesh RX CCMP failures=%lu",

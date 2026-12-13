@@ -13,3 +13,6 @@ morse_firmware_generate_component()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(c6_openmanet)
+
+# Keep mesh beacons and peering frames available when data fills the TX pool.
+target_compile_definitions(mmpktmem PRIVATE MMPKTMEM_TX_MGMT_POOL_N_BLOCKS=4)
