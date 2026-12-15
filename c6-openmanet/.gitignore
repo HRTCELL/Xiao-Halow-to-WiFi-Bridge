@@ -1,0 +1,8 @@
+mesh_credentials.h
+*.bin
+*.elf
+*.pcap
+build/
+dependencies.lock
+managed_components/
+__pycache__/

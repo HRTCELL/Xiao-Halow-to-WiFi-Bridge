@@ -1,0 +1,50 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HaLow bridge</title><style>*{box-sizing:border-box}body{font:1rem system-ui;color:#182d30;background:#f5f8f6;max-width:30rem;margin:auto;padding:1.4rem}h1{font-size:1.7rem}label{display:block;margin:1rem 0}input,select,button{display:block;width:100%;font:inherit;padding:.65rem;margin-top:.3rem;border:1px solid #92aaa5;border-radius:5px}button{background:#145c52;color:white}p{line-height:1.45}</style>
+<h1>HaLow bridge</h1><form id="form"><fieldset disabled><label><span></span><select name="lang"><option value="en">English</option><option value="es">Español</option><option value="zh">中文</option></select></label>
+<label><span></span><input name="mesh" maxlength="32" required></label>
+<label><span></span><input name="mesh_pass" type="password" maxlength="63" autocomplete="new-password"></label>
+<label><span></span><input name="ap" maxlength="32" required></label>
+<label><span></span><input name="ap_pass" type="password" minlength="8" maxlength="63" autocomplete="new-password"></label>
+<label><span></span><input name="country" maxlength="2" pattern="[A-Za-z]{2}" required></label>
+<label><span id="widthLabel"></span><select required name="width"></select></label>
+<label><span id="channelLabel"></span><select required name="channel"></select></label>
+<p id="hint"></p><button></button></fieldset></form><p role="status" id="msg"></p>
+<script>
+const words={
+en:['HaLow bridge settings','Language','HaLow mesh SSID','HaLow passphrase','Wi-Fi AP SSID','Wi-Fi AP passphrase','Country code','Leave passphrases blank to keep them. Saving restarts the bridge.','Save and restart','Saved. Reconnect to the Wi-Fi AP.','Could not save. Check the fields and country code.','Could not load settings. Reload this page.'],
+es:['Configuración del puente HaLow','Idioma','SSID de la red HaLow','Contraseña HaLow','SSID del punto de acceso Wi-Fi','Contraseña Wi-Fi','Código de país','Deje las contraseñas en blanco para conservarlas. Al guardar se reinicia el puente.','Guardar y reiniciar','Guardado. Vuelva a conectarse a la red Wi-Fi.','No se pudo guardar. Revise los campos y el código de país.','No se pudo cargar la configuración. Recargue la página.'],
+zh:['HaLow 网桥设置','语言','HaLow 网状网络名称','HaLow 密码','Wi-Fi 热点名称','Wi-Fi 热点密码','国家或地区代码','密码留空表示保留原密码。保存后网桥将重新启动。','保存并重启','已保存。请重新连接 Wi-Fi 热点。','保存失败。请检查输入内容和国家或地区代码。','无法加载设置。请刷新页面。']};
+const f=document.querySelector('form'), fields=f.elements, box=f.querySelector('fieldset'), msg=document.querySelector('#msg');
+const radioLabels={en:['Mesh operating width','Operating channel and center frequency'],es:['Ancho de banda de la red HaLow','Canal y frecuencia central'],zh:['HaLow 工作带宽','工作信道和中心频率']};
+let channels=[], requestId=0;
+function renderChannels(preferred){
+ const options=channels.filter(ch=>ch.width===Number(fields.width.value));
+ fields.channel.replaceChildren(...options.map(ch=>new Option(ch.channel+' · '+ch.hz/1000000+' MHz',ch.channel)));
+ if(options.some(ch=>ch.channel===preferred))fields.channel.value=preferred;
+}
+async function loadChannels(preferred){
+ const id=++requestId;
+ fields.width.replaceChildren();fields.channel.replaceChildren();channels=[];
+ const country=fields.country.value.trim().toUpperCase();
+ if(!/^[A-Z]{2}$/.test(country))return;
+ try{
+  const r=await fetch('/channels?country='+encodeURIComponent(country));
+  if(!r.ok)throw Error();
+  const rows=await r.json();
+  if(id!==requestId)return;
+  channels=rows;
+  const widths=[...new Set(rows.map(ch=>ch.width))].sort((a,b)=>a-b);
+  fields.width.replaceChildren(...widths.map(w=>new Option(w+' MHz',w)));
+  const current=rows.find(ch=>ch.channel===preferred);
+  if(current)fields.width.value=current.width;
+  renderChannels(preferred);
+  msg.textContent='';
+ }catch{if(id===requestId)msg.textContent=words[fields.lang.value][10]}
+}
+fields.country.oninput=()=>loadChannels(Number(fields.channel.value));
+fields.width.onchange=()=>renderChannels();
+function show(){const lang=fields.lang.value,w=words[lang];document.documentElement.lang=lang;document.title=document.querySelector('h1').textContent=w[0];f.querySelectorAll('label span:not([id])').forEach((e,i)=>e.textContent=w[i+1]);document.querySelector('#widthLabel').textContent=radioLabels[lang][0];document.querySelector('#channelLabel').textContent=radioLabels[lang][1];document.querySelector('#hint').textContent=w[7];f.querySelector('button').textContent=w[8]}
+fields.lang.onchange=show;show();
+async function load(){try{const r=await fetch('/settings');if(!r.ok)throw Error();const data=await r.json();for(const k of ['mesh','ap','country','lang'])fields[k].value=data[k];show();await loadChannels(data.channel);box.disabled=false}catch{msg.textContent=words[fields.lang.value][11]}}
+f.onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(f));data.channel=Number(data.channel);data.width=Number(data.width);data.country=data.country.trim().toUpperCase();box.disabled=true;try{const r=await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json','X-C6-Settings':'1'},body:JSON.stringify(data)});if(!r.ok)throw Error();msg.textContent=words[data.lang][9]}catch{msg.textContent=words[data.lang][10];box.disabled=false}};load();
+</script></html>
